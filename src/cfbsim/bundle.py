@@ -107,6 +107,9 @@ class PredictionBundle:
     season_stats: pd.DataFrame = field(default_factory=pd.DataFrame)
     game_logs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     board: list[dict[str, Any]] = field(default_factory=list)
+    # Each game behind live_scorecard: the pick, its win chance, and the real result.
+    # Built from this season's raw scores, so it stays local and public copies drop it.
+    season_picks: Any = None
     format_version: int = BUNDLE_FORMAT
 
 

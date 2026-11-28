@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -43,7 +44,7 @@ from cfbsim.bundle import (
     team_records,
 )
 from cfbsim.client import CFBDClient
-from cfbsim.config import HISTORICAL_SEASONS
+from cfbsim.config import HISTORICAL_SEASONS, PROJECT_ROOT
 from cfbsim.elo import EloParams, run_elo
 from cfbsim.features import ALL_FEATURES, FeatureParams, walk_forward
 from cfbsim.final_eval import FINAL_DIR, MANIFEST_NAME, is_complete
@@ -195,11 +196,16 @@ def _completed_matchups(games: pd.DataFrame, season: int) -> list[tuple[str, str
     ]
 
 
-def _live_scorecard(frame: pd.DataFrame, model: ProductionScoreModel, simulator: PairSimulator, season: int) -> dict[str, Any]:
-    """Score this season's games so far, each forecast from data before its kickoff."""
+def _score_season(
+    frame: pd.DataFrame, model: ProductionScoreModel, simulator: PairSimulator, season: int
+) -> tuple[dict[str, Any], pd.DataFrame | None]:
+    """Score this season's games so far, each forecast from data before its kickoff.
+
+    Returns the summary and one row per game, so every pick behind the summary can be checked.
+    """
     block = frame[frame["season"] == season].reset_index(drop=True)
     if block.empty:
-        return {}
+        return {}, None
     home_expected = model.predict(team_view(block, "home"))
     away_expected = model.predict(team_view(block, "away"))
     result = simulate_block(block, home_expected, away_expected, simulator.simulate)
@@ -208,7 +214,7 @@ def _live_scorecard(frame: pd.DataFrame, model: ProductionScoreModel, simulator:
     win = score(outcomes, probabilities)
     margin = point_errors((block["home_points"] - block["away_points"]).to_numpy(), result["means"]["margin"])
     total = point_errors((block["home_points"] + block["away_points"]).to_numpy(), result["means"]["total"])
-    return {
+    summary = {
         "games": win["games"],
         "accuracy": win["accuracy"],
         "log_loss": win["log_loss"],
@@ -219,6 +225,31 @@ def _live_scorecard(frame: pd.DataFrame, model: ProductionScoreModel, simulator:
         "total_rmse": total["rmse"],
         "total_bias": total["bias"],
     }
+    return summary, _season_picks(block, probabilities, result["means"]["margin"])
+
+
+def _season_picks(block: pd.DataFrame, home_win: np.ndarray, margin: np.ndarray) -> pd.DataFrame:
+    """One row per scored game, matching how `score` counts a pick as right or wrong."""
+    home, away = block["home_team"], block["away_team"]
+    home_won = block["home_win"].to_numpy() == 1
+    pick_home = home_win > 0.5
+    correct = np.where(home_win == 0.5, 0.5, (pick_home == home_won).astype(float))
+    return pd.DataFrame(
+        {
+            "date": [eastern_date(moment) for moment in block["start_date"]],
+            "week": block["week"],
+            "home": home,
+            "away": away,
+            "neutral_site": block["neutral_site"].astype(bool),
+            "pick": np.where(pick_home, home, away),
+            "pick_win_chance": np.round(np.where(pick_home, home_win, 1 - home_win), 3),
+            "projected_home_margin": np.round(margin, 1),
+            "home_points": block["home_points"].astype(int),
+            "away_points": block["away_points"].astype(int),
+            "winner": np.where(home_won, home, away),
+            "correct": correct,
+        }
+    )
 
 
 def assemble_production(
@@ -256,6 +287,7 @@ def assemble_production(
     last_game = current.loc[current["start_date"].idxmax()]
     week_label = f"week {last_game['week']}" if last_game["season_type"] == "regular" else "the postseason"
     teams, conferences = latest_teams(games, season)
+    live_scorecard, season_picks = _score_season(frame, score_model, simulator, season)
     return PredictionBundle(
         kind=PRODUCTION,
         title=f"{season} season",
@@ -278,7 +310,8 @@ def assemble_production(
         upcoming=_upcoming(
             [record for record in records if record.get("season") == season], now
         ),
-        live_scorecard=_live_scorecard(frame, score_model, simulator, season),
+        live_scorecard=live_scorecard,
+        season_picks=season_picks,
     )
 
 
@@ -298,6 +331,7 @@ def public_copy(bundle: PredictionBundle) -> PredictionBundle:
         board=[],
         game_logs={},
         season_stats=pd.DataFrame(),
+        season_picks=None,
     )
 
 
@@ -328,6 +362,21 @@ def build_adjustments(
 
 def public_adjustment_note() -> str:
     return "This public copy leaves out ESPN FPI values and player reports, so it shows the tested model alone."
+
+
+# data/ is ignored by git, so these per-game results (built from raw scores) stay local.
+SEASON_PICKS_DIR = PROJECT_ROOT / "data"
+
+
+def save_season_picks(bundle: PredictionBundle, directory: Path = SEASON_PICKS_DIR) -> Path | None:
+    """Write every game behind the season scorecard to a CSV that opens in any spreadsheet."""
+    picks = bundle.season_picks
+    if picks is None or len(picks) == 0:
+        return None
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"season_picks_{bundle.season}.csv"
+    picks.to_csv(path, index=False)
+    return path
 
 
 def log_upcoming_forecasts(bundle: PredictionBundle, days: int = 7, today: date | None = None) -> Any:

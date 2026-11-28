@@ -145,6 +145,9 @@ def _build_production(args: argparse.Namespace) -> int:
     for message in bundle.adjustment_messages:
         print(f"Note: {message}")
     print(f"Predicted {len(bundle.board)} remaining games.")
+    picks_path = production.save_season_picks(bundle)
+    if picks_path:
+        print(f"Saved every pick behind this season's accuracy to {picks_path} (stays on your computer)")
     if not args.public:
         log_path = production.log_upcoming_forecasts(bundle)
         if log_path:

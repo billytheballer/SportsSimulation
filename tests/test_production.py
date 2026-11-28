@@ -214,3 +214,18 @@ def test_public_copy_removes_scores_and_schedule_but_still_predicts(bundle):
     result = Predictor(public).predict(home, away, simulations=100)
     rematch = next(notice.text for notice in result.notices if "hypothetical rematch" in notice.text)
     assert "()" not in rematch and " 0, " not in rematch
+
+
+def test_season_picks_match_the_scorecard(bundle, tmp_path):
+    picks = bundle.season_picks
+    assert len(picks) == bundle.live_scorecard["games"]
+    assert picks["correct"].mean() == pytest.approx(bundle.live_scorecard["accuracy"])
+    home_won = picks["home_points"] > picks["away_points"]
+    assert (picks["winner"] == picks["home"].where(home_won, picks["away"])).all()
+    assert (picks["pick_win_chance"] >= 0.5).all()
+    path = production.save_season_picks(bundle, tmp_path)
+    assert pd.read_csv(path).shape[0] == len(picks)
+
+
+def test_public_copy_drops_season_picks(bundle):
+    assert production.public_copy(bundle).season_picks is None
